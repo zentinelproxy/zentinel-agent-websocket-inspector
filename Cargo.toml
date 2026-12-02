@@ -1,6 +1,6 @@
 [package]
 name = "zentinel-agent-websocket-inspector"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 authors = ["Zentinel Core Team"]
 description = "WebSocket inspection agent for Zentinel proxy"
@@ -18,7 +18,7 @@ name = "zentinel_agent_websocket_inspector"
 path = "src/lib.rs"
 
 [dependencies]
-zentinel-agent-protocol = "0.6"
+zentinel-agent-protocol = "0.6.69"
 tokio = { version = "1", features = ["full", "sync"] }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
