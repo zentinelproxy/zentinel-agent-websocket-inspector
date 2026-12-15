@@ -839,7 +839,20 @@ impl AgentHandlerV2 for WsInspectorAgent {
         AgentResponse::default_allow()
     }
 
-    async fn on_request_complete(&self, _event: RequestCompleteEvent) -> AgentResponse {
+    /// Release the rate-limit counters of a connection that has ended.
+    ///
+    /// The limiter keeps one entry per connection, keyed by the correlation
+    /// ID its frames carry, and nothing else removes it, so without this the
+    /// entry stays until the agent stops. The proxy sends the event when the
+    /// connection ends, to each agent that inspected its frames, whatever the
+    /// agent's `events` list says (Zentinel 26.11_3 and later).
+    async fn on_request_complete(&self, event: RequestCompleteEvent) -> AgentResponse {
+        self.state
+            .read()
+            .await
+            .rate_limiter
+            .remove_connection(&event.correlation_id)
+            .await;
         AgentResponse::default_allow()
     }
 
@@ -1111,6 +1124,152 @@ mod tests {
         assert!(AgentHandlerV2::on_configure(&agent, block, None).await);
         assert!(is_allowed(&send_one(&agent).await));
         assert!(!is_allowed(&send_one(&agent).await));
+    }
+
+    /// A frame from the connection with this correlation ID.
+    fn frame_for(correlation_id: &str) -> WebSocketFrameEvent {
+        WebSocketFrameEvent {
+            correlation_id: correlation_id.to_string(),
+            ..make_text_frame("hello", true)
+        }
+    }
+
+    /// Rate-limit decision for one frame on the named connection.
+    async fn send_on(agent: &WsInspectorAgent, correlation_id: &str) -> Option<WebSocketDecision> {
+        AgentHandlerV2::on_websocket_frame(agent, frame_for(correlation_id))
+            .await
+            .websocket_decision
+    }
+
+    fn complete_event(correlation_id: &str) -> RequestCompleteEvent {
+        RequestCompleteEvent {
+            correlation_id: correlation_id.to_string(),
+            status: 101,
+            duration_ms: 5,
+            request_body_size: 0,
+            response_body_size: 0,
+            upstream_attempts: 1,
+            upstream: None,
+            from_cache: false,
+            error: None,
+        }
+    }
+
+    /// Connections whose rate-limit counters the agent still holds.
+    async fn held(agent: &WsInspectorAgent) -> usize {
+        agent
+            .state
+            .read()
+            .await
+            .rate_limiter
+            .connection_count()
+            .await
+    }
+
+    fn is_allow_response(response: &AgentResponse) -> bool {
+        matches!(response.decision, zentinel_agent_protocol::Decision::Allow)
+    }
+
+    /// The proxy sends the event when the upgraded connection ends, so this
+    /// is where the connection's counters are released.
+    #[tokio::test]
+    async fn test_complete_releases_rate_limit_state_of_the_connection() {
+        let agent = limited_agent();
+
+        for _ in 0..3 {
+            assert!(is_allowed(&send_on(&agent, "conn-a").await));
+        }
+        assert_eq!(held(&agent).await, 1);
+
+        let response = AgentHandlerV2::on_request_complete(&agent, complete_event("conn-a")).await;
+        assert!(is_allow_response(&response));
+        assert_eq!(held(&agent).await, 0);
+
+        // A connection that reuses the ID starts on a fresh window.
+        for _ in 0..3 {
+            assert!(is_allowed(&send_on(&agent, "conn-a").await));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_complete_keeps_the_state_of_other_connections() {
+        let agent = limited_agent();
+
+        for _ in 0..3 {
+            assert!(is_allowed(&send_on(&agent, "conn-a").await));
+            assert!(is_allowed(&send_on(&agent, "conn-b").await));
+        }
+        assert_eq!(held(&agent).await, 2);
+
+        AgentHandlerV2::on_request_complete(&agent, complete_event("conn-a")).await;
+        assert_eq!(held(&agent).await, 1);
+
+        // conn-b is still at its limit, with the limits unchanged.
+        assert!(!is_allowed(&send_on(&agent, "conn-b").await));
+    }
+
+    #[tokio::test]
+    async fn test_complete_for_an_unknown_connection_changes_nothing() {
+        let agent = limited_agent();
+
+        // Nothing held yet: the proxy also sends the event for a connection
+        // this agent never saw a frame of.
+        let response = AgentHandlerV2::on_request_complete(&agent, complete_event("unknown")).await;
+        assert!(is_allow_response(&response));
+        assert_eq!(held(&agent).await, 0);
+
+        for _ in 0..3 {
+            assert!(is_allowed(&send_on(&agent, "conn-a").await));
+        }
+        AgentHandlerV2::on_request_complete(&agent, complete_event("unknown")).await;
+        assert_eq!(held(&agent).await, 1);
+        assert!(!is_allowed(&send_on(&agent, "conn-a").await));
+    }
+
+    #[tokio::test]
+    async fn test_complete_without_rate_limits_stores_and_removes_nothing() {
+        let agent = WsInspectorAgent::new(WsInspectorConfig::default()).unwrap();
+
+        for _ in 0..5 {
+            assert!(is_allowed(&send_on(&agent, "conn-a").await));
+        }
+        assert_eq!(held(&agent).await, 0);
+
+        let response = AgentHandlerV2::on_request_complete(&agent, complete_event("conn-a")).await;
+        assert!(is_allow_response(&response));
+        assert_eq!(held(&agent).await, 0);
+        assert!(is_allowed(&send_on(&agent, "conn-a").await));
+    }
+
+    #[tokio::test]
+    async fn test_complete_after_changed_limits_releases_the_state() {
+        let agent = limited_agent();
+        assert!(is_allowed(&send_on(&agent, "conn-a").await));
+        assert!(is_allowed(&send_on(&agent, "conn-b").await));
+
+        // New limits share the counters of the old ones.
+        let block = serde_json::json!({ "max-messages-per-sec": 4 });
+        assert!(AgentHandlerV2::on_configure(&agent, block, None).await);
+        assert_eq!(held(&agent).await, 2);
+
+        AgentHandlerV2::on_request_complete(&agent, complete_event("conn-a")).await;
+        assert_eq!(held(&agent).await, 1);
+    }
+
+    /// Limits switched off after a connection started: its counters are
+    /// still released when it ends.
+    #[tokio::test]
+    async fn test_complete_after_limits_turned_off_releases_the_state() {
+        let agent = limited_agent();
+        assert!(is_allowed(&send_on(&agent, "conn-a").await));
+        assert_eq!(held(&agent).await, 1);
+
+        let block = serde_json::json!({ "max-messages-per-sec": 0 });
+        assert!(AgentHandlerV2::on_configure(&agent, block, None).await);
+        assert_eq!(agent.state.read().await.config.max_messages_per_sec, 0);
+
+        AgentHandlerV2::on_request_complete(&agent, complete_event("conn-a")).await;
+        assert_eq!(held(&agent).await, 0);
     }
 
     #[tokio::test]

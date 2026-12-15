@@ -196,8 +196,19 @@ impl RateLimiter {
 
     /// Remove state for a closed connection.
     pub async fn remove_connection(&self, connection_id: &str) {
+        // Most connections hold no entry (rate limiting is off by default):
+        // look first, so that they do not take the write lock.
+        if !self.state.read().await.contains_key(connection_id) {
+            return;
+        }
         let mut state = self.state.write().await;
         state.remove(connection_id);
+    }
+
+    /// Number of connections whose state is held.
+    #[cfg(test)]
+    pub(crate) async fn connection_count(&self) -> usize {
+        self.state.read().await.len()
     }
 
     /// Clean up expired connection states.
@@ -361,5 +372,59 @@ mod tests {
         let result = limiter.check_and_record("conn1", 10).await;
         assert!(result.allowed);
         assert_eq!(result.message_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_remove_connection_keeps_other_connections() {
+        let config = RateLimitConfig {
+            max_messages_per_sec: 1,
+            max_bytes_per_sec: 0,
+            burst: 0,
+            window: Duration::from_secs(1),
+        };
+        let limiter = RateLimiter::new(config);
+
+        // Both connections use up their limit.
+        limiter.check_and_record("conn1", 10).await;
+        limiter.check_and_record("conn2", 10).await;
+        assert_eq!(limiter.connection_count().await, 2);
+
+        limiter.remove_connection("conn1").await;
+        assert_eq!(limiter.connection_count().await, 1);
+
+        // conn2 is still at its limit; conn1 starts fresh.
+        assert!(!limiter.check_and_record("conn2", 10).await.allowed);
+        assert!(limiter.check_and_record("conn1", 10).await.allowed);
+    }
+
+    #[tokio::test]
+    async fn test_remove_unknown_connection_changes_nothing() {
+        let config = RateLimitConfig {
+            max_messages_per_sec: 1,
+            max_bytes_per_sec: 0,
+            burst: 0,
+            window: Duration::from_secs(1),
+        };
+        let limiter = RateLimiter::new(config);
+
+        // On an empty map, and next to a connection that is held.
+        limiter.remove_connection("never-seen").await;
+        assert_eq!(limiter.connection_count().await, 0);
+
+        limiter.check_and_record("conn1", 10).await;
+        limiter.remove_connection("never-seen").await;
+        assert_eq!(limiter.connection_count().await, 1);
+        assert!(!limiter.check_and_record("conn1", 10).await.allowed);
+    }
+
+    #[tokio::test]
+    async fn test_disabled_limiter_holds_no_state() {
+        let limiter = RateLimiter::new(RateLimitConfig::default());
+
+        limiter.check_and_record("conn1", 10).await;
+        assert_eq!(limiter.connection_count().await, 0);
+
+        limiter.remove_connection("conn1").await;
+        assert_eq!(limiter.connection_count().await, 0);
     }
 }
