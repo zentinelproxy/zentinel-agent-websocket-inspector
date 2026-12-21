@@ -184,7 +184,7 @@ WS_BLOCK_MODE=false zentinel-websocket-inspector-agent \
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--socket <PATH>` | `AGENT_SOCKET` | `/tmp/zentinel-ws.sock` | Unix socket to listen on (agent protocol v2) |
-| `--grpc-address <ADDR>` | `WS_GRPC_ADDRESS` | none | Serve gRPC (agent protocol v2) on this address instead of the socket |
+| `--grpc-address <ADDR>` | `WS_GRPC_ADDRESS` | none | Serve gRPC (agent protocol v2) on this address instead of the socket. Zentinel sends no WebSocket frames over gRPC and, from 26.12_14, refuses a `websocket_frame` agent configured with it, so use the socket to inspect frames |
 | `--xss-detection` | `WS_XSS` | on | XSS patterns |
 | `--sqli-detection` | `WS_SQLI` | on | SQL injection patterns |
 | `--command-injection` | `WS_CMD` | on | Command injection patterns |
@@ -253,7 +253,8 @@ by [`scripts/smoke-test.sh`](scripts/smoke-test.sh) before anything is
 published, and CI runs the same smoke job on every push. Over the Unix socket
 and over gRPC, fail-closed, it checks the v2 handshake, that plain HTTP
 requests are forwarded, and that with the agent stopped requests are
-refused. The harness speaks plain HTTP only, so the frame checks are covered by
+refused. The agent subscribes to WebSocket frames over the socket only,
+as Zentinel refuses that over gRPC. The harness speaks plain HTTP only, so the frame checks are covered by
 `cargo test`, not by the smoke test. Locally:
 
 ```bash
