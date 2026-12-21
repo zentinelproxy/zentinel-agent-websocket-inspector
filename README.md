@@ -215,6 +215,9 @@ For each frame, in order:
 1. Size limit by opcode. Exceeded: close with `1009` (Message Too Big), tag `ws-size-limit`.
 2. Rate limit per connection, over a one-second window, counting frames in both
    directions. Exceeded: close with `1008` (Policy Violation), tag `ws-rate-limit`.
+   A connection's counters are released when the proxy reports the connection
+   complete (Zentinel 26.11_3 and later; older proxies do not send the event, and
+   the counters then stay until the agent stops).
 3. Control frames (close, ping, pong) are allowed.
 4. Text and continuation frames are matched against the enabled patterns and
    the JSON Schema; binary frames against the patterns (with
